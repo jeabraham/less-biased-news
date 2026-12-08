@@ -42,7 +42,10 @@ When an article is processed for a query with a rejection_prompt:
    Article ACCEPTED: [Title]
    ```
 
-4. **Article Status**: Rejected articles are marked with `status: "exclude"` and automatically filtered from HTML/text output.
+4. **Article Status**: Rejected articles are marked with `status: "exclude"`.
+   Web summaries list them in a collapsed "Rejected articles" section with the
+   recorded explanation when available. They remain excluded from text and email
+   summaries.
 
 ## Example Configuration
 
@@ -206,6 +209,6 @@ Possible future improvements:
 ## Security Considerations
 
 - No user input is directly passed to the LLM (only article content from trusted news sources)
-- Rejection responses are logged but not exposed to end users
+- Rejection responses are logged and may be displayed in web summaries and processing pages
 - No sensitive data is processed or stored
 - Security scanning (CodeQL) found no vulnerabilities in the implementation

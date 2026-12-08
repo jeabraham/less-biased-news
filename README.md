@@ -49,6 +49,14 @@ File output now writes `story-<article_id>.html` beside the summary. In web
 summaries, the existing status label (such as `[spin_genders]`, `[female_leader]`,
 or `[short_summary]`) links to that story's processing page.
 
+Each query section also has a collapsed **Rejected articles** list. The New
+Today section includes recent rejected articles as well, even when there are no
+accepted new articles. These entries show the title, source, date, and a short
+reason based on the recorded rejection check or query fallback. Their status
+labels link to the same processing pages when history is available; older cached
+articles without history remain unlinked. Rejected articles remain excluded from
+text and email summaries.
+
 The page includes the original provider data and URL, retrieved text, extraction
 attempts, candidate images (including those omitted by `max_images`), detected
 people, classification gates and query fallbacks, and image scores, confidence
