@@ -1,6 +1,7 @@
 import os
 import json
 import argparse
+import re
 from datetime import datetime
 import textwrap
 from datetime import datetime
@@ -429,6 +430,107 @@ def process_article_in_text(article, for_email, article_number, lines, section: 
         lines.append("")
 
 
+def article_source_and_date(article: dict) -> tuple[str, str]:
+    source = article.get("source", "")
+    source = str(source.get("name", source) if isinstance(source, dict) else source) if source else ""
+    published = article.get("published_at", article.get("publishedAt", ""))
+    date_str = ""
+    if published:
+        try:
+            date_to_parse = published
+            if isinstance(published, str) and published.endswith('Z'):
+                date_to_parse = published.replace('Z', '+00:00')
+            date_str = datetime.fromisoformat(date_to_parse).strftime("%b %d, %Y")
+        except (ValueError, TypeError, AttributeError):
+            try:
+                if isinstance(published, str) and len(published) >= 10:
+                    date_str = datetime.strptime(published[:10], "%Y-%m-%d").strftime("%b %d, %Y")
+                else:
+                    date_str = str(published)[:10]
+            except (ValueError, TypeError):
+                date_str = str(published)[:20]
+    return source, date_str
+
+
+def rejection_reason(article: dict) -> str:
+    """Describe the recorded exclusion without inferring an unrecorded decision."""
+    history = article.get("processing_history") or {}
+    steps = history.get("steps", [])
+    response = article.get("rejection_response")
+    if not isinstance(response, str):
+        response = next((step.get("details", {}).get("response")
+                         for step in reversed(steps)
+                         if step.get("name") == "Rejection check"
+                         and step.get("details", {}).get("rejected")), None)
+    if isinstance(response, str):
+        explanation = re.sub(r"^\s*REJECT\b[\s:;,\-–—]*", "", response, flags=re.IGNORECASE)
+        if explanation != response and explanation.strip():
+            explanation = " ".join(explanation.split())
+            return explanation if len(explanation) <= 160 else explanation[:157].rstrip() + "..."
+        return "rejection check"
+
+    for step in reversed(steps):
+        details = step.get("details", {})
+        if step.get("name") == "Image-based fallback" and details.get("status") == "exclude":
+            return "image-based query fallback"
+        if step.get("name") == "Text-based decision" and details.get("status") == "exclude":
+            if details.get("reason") == "Female name fallback":
+                return "female-name query fallback"
+            break
+    else:
+        return ""
+
+    for step in reversed(steps):
+        details = step.get("details", {})
+        if step.get("name") == "Leadership classification skipped":
+            return "query fallback; leadership classification disabled"
+        if step.get("name") == "Leadership classification":
+            if details.get("error"):
+                return "query fallback; leadership classification error"
+            if not details.get("llm_called"):
+                missing = []
+                if details.get("require_female_names") and not details.get("female_names"):
+                    missing.append("no female names detected")
+                if details.get("require_leadership_keywords") and not details.get("matching_keywords"):
+                    missing.append("no leadership keywords detected")
+                if missing:
+                    return "query fallback; " + ", ".join(missing)
+            if details.get("llm_called") and details.get("is_female_leader") is False:
+                return "query fallback; female leadership not confirmed"
+            break
+    return "query fallback"
+
+
+def render_rejected_articles(articles: list) -> str:
+    """Render (query name, article) pairs in a collapsed disclosure."""
+    parts = [f"<details><summary>Rejected articles ({len(articles)})</summary>"]
+    if articles:
+        parts.append("<ul>")
+        for query_name, article in articles:
+            title = html_escape(str(article.get("title") or "No title"))
+            url = str(article.get("url") or "")
+            if re.match(r"^https?://", url, re.IGNORECASE):
+                title = f"<a href='{html_escape(url, quote=True)}' target='_blank' style='font-weight: bold;'>{title}</a>"
+            query = f" <em>({html_escape(str(query_name))})</em>" if query_name else ""
+            reason = rejection_reason(article)
+            label = f"rejected - {reason}" if reason else "rejected"
+            label = f"[{html_escape(label)}]"
+            if article.get("processing_page") and article.get("processing_history"):
+                page = html_escape(str(article["processing_page"]), quote=True)
+                label = f"<a href='{page}'>{label}</a>"
+            source, date_str = article_source_and_date(article)
+            metadata = [label] + [html_escape(value) for value in (source, date_str) if value]
+            parts.append(
+                f"<li>{title}{query}"
+                f"<div style='font-size: 0.85em; color: #666'>{' | '.join(metadata)}</div></li>"
+            )
+        parts.append("</ul>")
+    else:
+        parts.append("<p>No rejected articles.</p>")
+    parts.append("</details>")
+    return "\n".join(parts)
+
+
 def render_article_to_html(article: dict, query_name: str = None, cfg: dict = None) -> str:
     """
     Render an individual article into HTML format.
@@ -462,43 +564,12 @@ def render_article_to_html(article: dict, query_name: str = None, cfg: dict = No
         if article.get("leader_name"):
             status_display += f" ({article['leader_name']})"
     
-    # Get source and date information
-    source = article.get("source", "")
-    published = article.get("published_at", article.get("publishedAt", ""))
-    
-    # Format the date if available
-    # Note: NewsAPI and MediaStack return ISO 8601 formatted dates (e.g., '2024-01-15T10:30:00Z')
-    date_str = ""
-    if published:
-        try:
-            # Handle ISO 8601 date formats
-            # Replace 'Z' with '+00:00' for fromisoformat() compatibility (Python 3.7+)
-            date_to_parse = published
-            if isinstance(published, str) and published.endswith('Z'):
-                date_to_parse = published.replace('Z', '+00:00')
-            
-            dt = datetime.fromisoformat(date_to_parse)
-            date_str = dt.strftime("%b %d, %Y")
-        except (ValueError, TypeError, AttributeError):
-            # Fallback: Try to extract just the date part from ISO 8601 format
-            try:
-                if isinstance(published, str) and len(published) >= 10:
-                    # Assumes ISO 8601 format where first 10 chars are YYYY-MM-DD
-                    date_part = published[:10]
-                    dt = datetime.strptime(date_part, "%Y-%m-%d")
-                    date_str = dt.strftime("%b %d, %Y")
-                else:
-                    # If date is very short, just use it as-is (truncated)
-                    date_str = str(published)[:10] if published else ""
-            except (ValueError, TypeError):
-                # Last resort: Display truncated raw string for debugging
-                date_str = str(published)[:20] if published else ""
-    
+    source, date_str = article_source_and_date(article)
+
     # Build metadata string
     metadata_parts = []
     if source:
-        source_name = source.get("name", source) if isinstance(source, dict) else source
-        metadata_parts.append(str(source_name))
+        metadata_parts.append(source)
     if date_str:
         metadata_parts.append(str(date_str))
     metadata_str = " | ".join(metadata_parts)
@@ -778,13 +849,15 @@ def generate_html(results: dict, metadata: dict = None, cfg: dict = None) -> str
     ])
 
     # Gather articles tagged as "new_today"
-    new_today_articles = get_new_today_articles(results)
+    all_new_today_articles = get_new_today_articles(results, include_excluded=True)
+    new_today_articles = [(name, art) for name, art in all_new_today_articles if art.get("status") != "exclude"]
+    new_today_rejected = [(name, art) for name, art in all_new_today_articles if art.get("status") == "exclude"]
 
     # Generate the Table of Contents (TOC) FIRST
     html.append("    <div class='toc'>")
     html.append("      <h2>Table of Contents</h2>")
     html.append("      <ul>")
-    if new_today_articles:
+    if all_new_today_articles:
         html.append("        <li><a href='#new_today'>New Today</a></li>")  # Add "New Today" to TOC
     for query_name in results:
         section_id = query_name.replace(" ", "_").lower()  # Generate HTML-safe IDs
@@ -794,7 +867,7 @@ def generate_html(results: dict, metadata: dict = None, cfg: dict = None) -> str
     html.append("    <hr>")  # Separate TOC from the content
 
     # Then add the "New Today" section if applicable
-    if new_today_articles:
+    if all_new_today_articles:
         html.append("    <section id='new_today'>")
         html.append("      <h2>New Today</h2>")
         html.append("      <ul>")
@@ -805,6 +878,7 @@ def generate_html(results: dict, metadata: dict = None, cfg: dict = None) -> str
                 continue  # Skip excluded articles
             html.append(render_article_to_html(art, query_name=query_name, cfg=cfg))
         html.append("      </ul>")
+        html.append(render_rejected_articles(new_today_rejected))
         html.append("      <hr>")
         html.append("    </section>")
 
@@ -827,6 +901,9 @@ def generate_html(results: dict, metadata: dict = None, cfg: dict = None) -> str
             html.append(render_article_to_html(art, cfg=cfg))
 
         html.append("      </ul>")
+        rejected = [(None, art) for art in articles
+                    if isinstance(art, dict) and art.get("status") == "exclude"]
+        html.append(render_rejected_articles(rejected))
         # Add "Table of Contents" link at the end of the section
         html.append(
             "      <a class='toc-link' href='#' onclick='window.scrollTo({top: 0, behavior: \"smooth\"});'>Back to Table of Contents</a>")
@@ -842,7 +919,7 @@ def generate_html(results: dict, metadata: dict = None, cfg: dict = None) -> str
     return "\n".join(html)
 
 
-def get_new_today_articles(results):
+def get_new_today_articles(results, include_excluded=False):
     """
     Get all articles marked as new today across all queries.
     
@@ -850,6 +927,8 @@ def get_new_today_articles(results):
     ----------
     results : dict
         Dictionary where keys are query names and values are lists of article dicts
+    include_excluded : bool
+        Include excluded articles as well as accepted ones.
         
     Returns:
     --------
@@ -866,9 +945,8 @@ def get_new_today_articles(results):
         for art in articles:
             if not isinstance(art, dict):
                 continue
-            if art.get("new_today", False):
-                if art.get("status") != "exclude":
-                    new_today_articles.append((query_name, art))
+            if art.get("new_today", False) and (include_excluded or art.get("status") != "exclude"):
+                new_today_articles.append((query_name, art))
     return new_today_articles
 
 def main():

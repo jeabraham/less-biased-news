@@ -127,6 +127,115 @@ class ProcessingHistoryTests(unittest.TestCase):
         self.pipeline.clean_article.assert_not_called()
         self.pipeline.analyze_image_gender.assert_not_called()
 
+    def test_rejected_article_accordion_links_existing_processing_page(self):
+        self.qcfg["rejection_prompt"] = "reject_test"
+        self.pipeline.reject_classification = Mock(return_value=(True, "REJECT: Low SEO content"))
+        self.art.update(title="A <story>", source={"name": "News & Co"},
+                        published_at="2026-12-08T10:00:00Z", new_today=True)
+        self.process()
+        with tempfile.TemporaryDirectory() as directory:
+            results = {"Canada": [self.art]}
+            history.write_processing_pages(results, directory)
+            output = news_formatter.generate_html(results)
+            today = output.split("<section id='new_today'>", 1)[1].split("</section>", 1)[0]
+            canada = output.split("<section id='canada'>", 1)[1].split("</section>", 1)[0]
+            for section in (today, canada):
+                self.assertIn("<details><summary>Rejected articles (1)</summary>", section)
+                self.assertIn("A &lt;story&gt;", section)
+                self.assertIn("[rejected - Low SEO content]", section)
+                self.assertIn("News &amp; Co | Dec 08, 2026", section)
+                self.assertIn(f"href='{self.art['processing_page']}'", section)
+                self.assertNotIn("Provider description", section)
+                self.assertNotIn("<img", section)
+            self.assertIn("<em>(Canada)</em>", today)
+            self.assertTrue((Path(directory) / self.art["processing_page"]).exists())
+            self.assertNotIn("New Today", news_formatter.generate_text(results))
+            self.assertNotIn("A <story>", news_formatter.generate_text(results, for_email=True))
+
+    def test_rejection_reasons_follow_actual_fallback_decisions(self):
+        self.qcfg.update(fallback="exclude", classification=True)
+        self.cfg["leadership_keywords"] = ["minister"]
+        self.process()
+        self.assertEqual(news_formatter.rejection_reason(self.art),
+                         "query fallback; no female names detected, no leadership keywords detected")
+
+        self.art.pop("processing_history")
+        self.cfg["female_leadership_detection"] = {"use_local_checks": False}
+        self.pipeline.classify_leadership = Mock(return_value=(False, None))
+        self.process()
+        self.assertEqual(news_formatter.rejection_reason(self.art),
+                         "query fallback; female leadership not confirmed")
+
+        self.art.pop("processing_history")
+        self.pipeline.classify_leadership.side_effect = RuntimeError("model unavailable")
+        self.process()
+        self.assertEqual(news_formatter.rejection_reason(self.art),
+                         "query fallback; leadership classification error")
+
+        self.art.pop("processing_history")
+        self.qcfg["classification"] = False
+        self.process()
+        self.assertEqual(news_formatter.rejection_reason(self.art),
+                         "query fallback; leadership classification disabled")
+
+    def test_rejection_female_name_fallback_and_mixed_section(self):
+        self.qcfg.update(fallback="short_summary", fallback_women="exclude", classification=False)
+        self.nlp.return_value = types.SimpleNamespace(
+            ents=[types.SimpleNamespace(text="Alice", label_="PERSON")])
+        self.pipeline.categorize_article_and_generate_content(
+            self.art, [], self.cfg, self.qcfg, Mock(), self.nlp, {"Alice": "female"}, self.stats, True)
+        self.assertEqual(news_formatter.rejection_reason(self.art), "female-name query fallback")
+        accepted = {"title": "Accepted story", "url": "https://example.com/accepted",
+                    "status": "short_summary", "content": "Accepted summary", "new_today": True}
+        output = news_formatter.generate_html({"Example": [self.art, accepted]})
+        section = output.split("<section id='example'>", 1)[1].split("</section>", 1)[0]
+        visible, disclosure = section.split("<details>", 1)
+        self.assertIn("Accepted summary", visible)
+        self.assertNotIn("A story", visible)
+        self.assertIn("A story", disclosure)
+        self.assertNotIn("Accepted story", disclosure)
+
+    def test_rejected_image_fallback_and_legacy_entries(self):
+        self.qcfg.update(fallback="short_summary", fallback_image_female="exclude")
+        self.pipeline.analyze_image_gender.return_value = (
+            [{"gender": "Woman", "confidence": 0.9, "prominence": 0.5}], (800, 600))
+        self.process(["image"])
+        self.assertEqual(news_formatter.rejection_reason(self.art), "image-based query fallback")
+        legacy = {"title": "Old story", "status": "exclude"}
+        output = news_formatter.generate_html({"Old": [legacy], "Empty": []})
+        self.assertIn("[rejected]", output)
+        self.assertIn("<summary>Rejected articles (0)</summary>", output)
+        self.assertNotIn("story-", output)
+        self.assertNotIn("new_today", output)
+
+    def test_rejection_response_is_escaped_and_uses_history_if_needed(self):
+        history.start_history(self.art)
+        history.record_step(self.art, "Rejection check",
+                            {"rejected": True, "response": "REJECT - <bad> & irrelevant"})
+        self.art.update(status="exclude", source="<source>", url="https://example.com/?a=1&b=2")
+        output = news_formatter.generate_html({"Example": [self.art]})
+        self.assertIn("[rejected - &lt;bad&gt; &amp; irrelevant]", output)
+        self.assertIn("&lt;source&gt;", output)
+        self.assertIn("https://example.com/?a=1&amp;b=2", output)
+        self.assertNotIn("<bad>", output)
+        self.art["url"] = "javascript:alert(1)"
+        self.assertNotIn("javascript:", news_formatter.generate_html({"Example": [self.art]}))
+
+    def test_standalone_formatter_writes_cached_rejection_history(self):
+        self.qcfg["rejection_prompt"] = "reject_test"
+        self.pipeline.reject_classification = Mock(return_value=(True, "REJECT"))
+        self.process()
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "Example_cache.json"
+            cache.write_text(json.dumps({"articles": {"key": {"article_data": self.art}}}))
+            output = Path(directory) / "summary.html"
+            with patch.object(news_formatter, "find_query_files", return_value={"Example": str(cache)}), \
+                    patch.object(sys, "argv", ["news_formatter.py", "--format", "html", "--output", str(output)]):
+                news_formatter.main()
+            page = f"story-{history.get_article_id(self.art)}.html"
+            self.assertIn(f"href='{page}'>[rejected - rejection check]</a>", output.read_text())
+            self.assertTrue((output.parent / page).exists())
+
     def test_classification_gates_and_error_are_visible(self):
         result = self.pipeline.identify_female_leadership(
             "No keywords", {}, {}, [], self.stats, Mock(), history_article=self.art)
